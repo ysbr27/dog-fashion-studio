@@ -482,8 +482,10 @@ const J = [xs * 0.66, yc - rc * 0.25, s * rc * wid * 0.62]; // legs set apart so
 const Lg = J[1] - lr * 0.85;
 const u = rot(th, Lg * 0.5), E1 = [J[0] + u[0], J[1] + u[1], J[2]];
 const v = rot(th - flex, Lg * 0.5), P1 = [E1[0] + v[0], E1[1] + v[1], J[2]];
+const st = prims.length;
 R(J, E1, lr * 1.38, lr * 1.0, lr * 0.8, P_LEG); R(E1, P1, lr * 1.0, lr * 0.82, lr * 0.4, P_LEG);
 E(P1[0] + lr * 0.35, P1[1], J[2], lr * 1.25, lr * 0.85, lr * 1.05, lr * 0.4, P_LEG);
+for (let q = st; q < prims.length; q++) prims[q].leg = legs.length;
 legs.push({ J, E: E1, P: P1, front: true, s });
 }
 for (const s of [1, -1]) { // rear
@@ -495,8 +497,10 @@ const a = rot(th + 0.35, Lg * 0.45), K = [J[0] + a[0], J[1] + a[1], J[2]];
 const b = rot(th - 0.55 - flex * 0.5, Lg * 0.42), Hk = [K[0] + b[0], K[1] + b[1], J[2]];
 const mL = Math.max(Hk[1] - lr * 0.85, Lg * 0.1);
 const c = rot(th * 0.6 + flex * 0.9, mL), Pw = [Hk[0] + c[0], Hk[1] + c[1], J[2]];
+const st = prims.length;
 R(J, K, lr * 2.05, lr * 1.2, rc * 0.3, P_LEG); R(K, Hk, lr * 1.15, lr * 0.8, lr * 0.4, P_LEG); R(Hk, Pw, lr * 0.8, lr * 0.75, lr * 0.3, P_LEG);
 E(Pw[0] + lr * 0.35, Pw[1], J[2], lr * 1.2, lr * 0.82, lr * 1.0, lr * 0.4, P_LEG);
+for (let q = st; q < prims.length; q++) prims[q].leg = legs.length;
 legs.push({ J, E: K, P: Pw, H: Hk, front: false, s }); // H = hock: rear legs have three segments
 }
 const TT = { down: [200, 235, 250], up: [148, 122, 108], curl: [112, 62, 12], saber: [212, 248, 256], otter: [194, 208, 214], stub: [165] };
@@ -534,6 +538,20 @@ const di = primDist(p, x, y, z);
 d = d > 1e8 ? di : smin(d, di, p.k);
 }
 return d - dog.fluff;
+}
+function sdfLeg(dog, li, x, y, z) { // one leg alone (no other legs, no torso): used to measure leg sections
+let d = 1e9;
+for (const p of dog.prims) { if (p.leg !== li) continue; const di = primDist(p, x, y, z); d = d > 1e8 ? di : smin(d, di, p.k); }
+return d - dog.fluff;
+}
+function rayExitLeg(dog, li, px, py, pz, dx, dy, dz, maxD, step) { // outermost exit of this leg along the ray: a ring around a bent joint must clear the neighbouring segment too
+let last = 0, prevIn = sdfLeg(dog, li, px, py, pz) < 0, prev = 0;
+for (let s = step; s <= maxD; s += step) {
+const inn = sdfLeg(dog, li, px + dx * s, py + dy * s, pz + dz * s) < 0;
+if (prevIn && !inn) { let a = prev, b = s; for (let it = 0; it < 6; it++) { const m = (a + b) / 2; if (sdfLeg(dog, li, px + dx * m, py + dy * m, pz + dz * m) >= 0) b = m; else a = m; } last = (a + b) / 2; }
+prevIn = inn; prev = s;
+}
+return last;
 }
 function buildGrid(dog, res, mask = 127) {
 const b = dog.bounds, pad = dog.H * 0.1 + dog.fluff;
@@ -899,7 +917,7 @@ function bodyModel(dog, res) {
     const thQ = Math.atan2(Q[2], nc);
     const lr = d => { // leg section radius function around the leg axis; θ=0 cranial (+x), +π/2 = +z
       const A = at(d), N = [-A.T[1], A.T[0]]; // perpendicular in the sagittal plane: cranial when the leg points down
-      return { A, N, r: th => { const c = Math.cos(th), sn = Math.sin(th); const v = rayExit(dog, A.p[0], A.p[1], A.p[2], N[0] * c, N[1] * c, sn, dog.lr * 4, P_LEG, dog.lr * 0.06); return v > 0 ? v : dog.lr; } };
+      return { A, N, r: th => { const c = Math.cos(th), sn = Math.sin(th); const v = rayExitLeg(dog, idx, A.p[0], A.p[1], A.p[2], N[0] * c, N[1] * c, sn, dog.lr * 4, dog.lr * 0.06); return v > 0 ? v : dog.lr; } };
     };
     const girth = d => { const S = lr(d); let Lg = 0, prev = null; for (let i = 0; i <= 32; i++) { const th = i / 32 * 2 * Math.PI, rr = S.r(th), p = [rr * Math.cos(th), rr * Math.sin(th)]; if (prev) Lg += Math.hypot(p[0] - prev[0], p[1] - prev[1]); prev = p; } return Lg; };
     const hockD = L.H ? lens[0] + lens[1] : total;
@@ -1046,7 +1064,7 @@ function draftGarment(key, B, M, opt) {
   /* ---- sleeve (tube with a cap) ---- */
   function sleeve(L, arm, lenFrac, cuff, nameS) {
     const legLen = L.total - L.dQ;
-    const Ls = Math.min(clamp(legLen * lenFrac, 0.02, legLen * 0.95), L.front ? 1e9 : Math.max(L.hockD - L.dQ - clamp(hb * 1.1, 0.012, 0.05) - dog.lr * 0.6, 0.02)); // rear: pernera + cuff end above the hock
+    const Ls = Math.min(clamp(legLen * lenFrac, 0.02, legLen * 0.95), L.front ? 1e9 : Math.max(L.hockD - L.dQ - clamp(hb * 1.1, 0.012, 0.05) - dog.lr * 3.0, 0.02)); // rear: pernera + cuff end above the hock
     const g0 = legGirth(L, L.dQ + 0.01), g1 = legGirth(L, L.dQ + Ls);
     const Ws = g0 * (L.front ? 1.18 : 1.34) + 0.008 + easeA * 0.2, Wc = Math.min(g1 * (L.front ? 1.28 : 1.5) + 0.01, Ws);
     const want = arm.Po * 1.02; let capH = 0; for (let i = 0; i < 30; i++) { const len = 2 * Math.hypot(Ws / 2, capH) * 1.04; if (len >= want) break; capH += Ws * 0.03; }
@@ -1056,7 +1074,7 @@ function draftGarment(key, B, M, opt) {
     sew(pc, a, b, pc, c, d); // underarm seam closes the tube
     let cuffP = null;
     if (cuff) {
-      const hc = clamp(hb * 1.1, 0.012, 0.05), Wcf = Wc * (L.front ? 0.9 : 0.98);
+      const hc = clamp(hb * 1.1, 0.012, 0.05), Wcf = L.front ? Wc * 0.9 : Math.min(Wc * 0.98, g1 * 1.12 + 0.006); // rear: snug rib cuff at the gaskin (a loose one flops into the hock)
       const ca = P2(0, 0), cb = P2(hc, 0), cc = P2(hc, Wcf), cd = P2(0, Wcf);
       cuffP = addPiece({ name: 'Puño ' + nameS.split(' ').slice(1).join(' '), pts: [ca, cb, cc, cd], place: { kind: 'leg', leg: L.idx, d0: L.dQ - dog.lr * 0.2 + Ls, theta0: Math.PI, sgn: L.side > 0 ? -1 : 1, gap: 0.009 }, layer: 0, trim: trimCol, grain: 90, uv: [30 + L.idx * 3, 0], rib: true, fabric: 'punto' });
       sew(cuffP, cd, ca, pc, b, c); sew(cuffP, ca, cb, cuffP, cc, cd);
@@ -1128,7 +1146,7 @@ function draftGarment(key, B, M, opt) {
       let cl = cutsL[ci], lx = l, plx = pl; if (male && !L.front) { cl = cutR2; lx = sg > 0 ? crotch.P : crotch.M; plx = crotch.pcP; }
       const sf = sleeveF * sleeveLen * (L.front ? 1 : 0.82);
       if (sleeveLen && sf > 0.03) {
-        const sl = sleeve(L, A, sf, key === 'hoodie' || key === 'sueter' || (key === 'pijama' && sf > 0.4), (L.front ? 'Manga ' : 'Pernera ') + (sg > 0 ? 'izq.' : 'der.'));
+        const sl = sleeve(L, A, sf, key === 'hoodie' || key === 'sueter' || (key === 'pijama' && sf > 0.4 && L.front), (L.front ? 'Manga ' : 'Pernera ') + (sg > 0 ? 'izq.' : 'der.'));
         sew(sl.pc, sl.m, sl.a, pb, b.cut1(cb), b.cut0(cb)); // outer half of the cap -> back armhole
         sew(sl.pc, sl.d, sl.m, plx, lx.cut1(cl), lx.cut0(cl)); // inner half -> belly armhole
       }
@@ -1389,6 +1407,7 @@ Small-steps XPBD (Macklin et al. 2019): many substeps, one constraint pass each.
  - collision: dog signed-distance grid + fabric thickness + per-layer offset, Coulomb-like friction
  - self/layer collision: spatial hash, vertex-vertex, skipping topological neighbours
  - strain limiting, floor, pins, mouse/VR grab; sleeps when at rest. */
+const sewing0 = o => o.sewT < o.sewDur;
 class ClothSim {
   constructor(A, fabric, grid) {
     const n = A.nv; this.n = n; this.A = A;
@@ -1431,14 +1450,17 @@ class ClothSim {
     this.asleep = false; this.still = 0;
   }
   setPin(i, on) { if (on) this.pins.add(i); else this.pins.delete(i); this.setFabric(this.f); this.wake(); }
-  wake() { this.asleep = false; this.still = 0; }
+  wake() { this.asleep = false; this.still = 0; this.post = 0; }
   resew() { this.X.set(this.X0); this.P.set(this.X0); this.sewT = 0; this.wake(); }
   setSeamOpen(pairs, open) { const set = new Set(pairs.map(p => p[0] + ':' + p[1])); for (let k = 0; k < this.ns; k++) if (set.has(this.Sa[k] + ':' + this.Sb[k])) this.Son[k] = open ? 0 : (this.Skind[k] === 3 ? this.Son[k] || 0 : 1); this.wake(); }
   step(dt) {
     const n = this.n, X = this.X, P = this.P, W = this.W, sub = this.sub, h = dt / sub, h2 = h * h, G = this.G;
     const RB = this.RIB, E = this.E, Er = this.Erest, Ec = this.Ecos2, Bd = this.Bd, Br = this.Brest, ne = this.ne, nb = this.nb;
     const EW = this.EW, EF = this.EF, BBc = this.BB, MS = this.MS, TH = this.TH, ih2 = 1 / h2;
-    const damp = Math.max(0, 1 - this.damp * h), gy = -9.81 * h2, th = this.thick, fr = this.fric, LAYER = this.LAYER;
+    // settling: once the drape has had ~3 s undisturbed, bleed off velocity progressively so contact chatter in tight
+    // creases (armpit, groin) dies out and the solver can sleep; any interaction calls wake() and restores full dynamics
+    const settle = (!sewing0(this) && !this.grab && !(this.wind > 0) && (this.post || 0) > 180) ? Math.min(0.85, (this.post - 180) / 240 * 0.85) : 0;
+    const damp = Math.max(0, 1 - this.damp * h) * (1 - settle), gy = -9.81 * h2, th = this.thick, fr = this.fric, LAYER = this.LAYER;
     const sewing = this.sewT < this.sewDur; const sewF = sewing ? Math.max(0, 1 - this.sewT / this.sewDur) : 0;
     const nrm = [0, 0, 0]; let maxMove = 0;
     const wind = this.wind, tm = this.time, Nn = this.N;
@@ -1507,7 +1529,7 @@ class ClothSim {
     // adaptive sub-stepping: if the drape keeps oscillating after sewing, spend more sub-steps on it (bounded)
     if (!sewing && !this.grab && wind <= 0) { this.post = (this.post || 0) + 1; if (this.post > 100 && this.post % 40 === 0 && this.avgMove > 7e-5 && this.sub < this.maxSub) this.sub += 3; } else this.post = 0;
     const moving = sewing || this.grab || wind > 0 || this.avgMove > 7e-5;
-    this.still = moving ? 0 : this.still + 1; if (this.still > 30) this.asleep = true;
+    this.still = moving ? 0 : this.still + 1; if (this.still > 30 || (this.post || 0) > 540) this.asleep = true; // hard cap: ~9 s undisturbed, sleep even if a closed crease still chatters
     return maxMove;
   }
   buildNear() { // pieces a vertex must ignore in self collision: those sewn to it within ~2.5 edges
@@ -3530,9 +3552,25 @@ const Export = (() => {
       const foot = [0xfa, 0xbc, 0xab, 0x09, 0xd0, 0xc8, 0xd4, 0x66, 0xb1, 0x76, 0xfb, 0x83, 0x1c, 0xf7, 0x26, 0x7e]; w(new Uint8Array(foot)); w(new Uint8Array(4)); const padN = (16 - (pos % 16)) % 16; w(new Uint8Array(padN || 16)); w(u32(7400)); w(new Uint8Array(120)); w(new Uint8Array([0xf8, 0x5a, 0x8c, 0x6a, 0xde, 0xf5, 0xd9, 0x7e, 0xec, 0xe9, 0x0c, 0xe3, 0x75, 0x8f, 0x29, 0x0b]));
       return new Blob(chunks, { type: 'application/octet-stream' }); } };
   }
+  function dogFbx(N, P70) { // the dog mannequin as a second mesh (same scale convention as the garment)
+    const dm = dogMesh(), idx = [], nrm = [];
+    for (let t = 0; t < dm.idx.length; t += 3) idx.push(dm.idx[t], dm.idx[t + 1], ~dm.idx[t + 2]);
+    for (let t = 0; t < dm.idx.length; t++) { const v = dm.idx[t]; nrm.push(dm.nrm[v * 3], dm.nrm[v * 3 + 1], dm.nrm[v * 3 + 2]); }
+    const c = hexToRgb(S.model.color).map(v => v / 255);
+    return [
+      N('Geometry', [['L', 2001], ['S', 'Perro\u0000\u0001Geometry'], ['S', 'Mesh']], [
+        N('Vertices', [['d', Array.from(dm.pos)]]), N('PolygonVertexIndex', [['i', idx]]), N('GeometryVersion', [['I', 124]]),
+        N('LayerElementNormal', [['I', 0]], [N('Version', [['I', 101]]), N('Name', [['S', '']]), N('MappingInformationType', [['S', 'ByPolygonVertex']]), N('ReferenceInformationType', [['S', 'Direct']]), N('Normals', [['d', nrm]])]),
+        N('LayerElementMaterial', [['I', 0]], [N('Version', [['I', 101]]), N('Name', [['S', '']]), N('MappingInformationType', [['S', 'AllSame']]), N('ReferenceInformationType', [['S', 'IndexToDirect']]), N('Materials', [['i', [0]]])]),
+        N('Layer', [['I', 0]], [N('Version', [['I', 100]]), ...['LayerElementNormal', 'LayerElementMaterial'].map(t => N('LayerElement', [], [N('Type', [['S', t]]), N('TypedIndex', [['I', 0]])]))])
+      ]),
+      N('Model', [['L', 2002], ['S', 'Perro\u0000\u0001Model'], ['S', 'Mesh']], [N('Version', [['I', 232]]), P70([['Lcl Scaling', 'Lcl Scaling', '', 'A', ['D', 100], ['D', 100], ['D', 100]]]), N('Shading', [['C', 1]]), N('Culling', [['S', 'CullingOff']])]),
+      N('Material', [['L', 2003], ['S', 'Maqueta\u0000\u0001Material'], ['S', '']], [N('Version', [['I', 102]]), N('ShadingModel', [['S', 'phong']]), N('MultiLayer', [['I', 0]]), P70([['DiffuseColor', 'Color', '', 'A', ['D', c[0]], ['D', c[1]], ['D', c[2]]], ['Opacity', 'double', 'Number', '', ['D', +S.model.mat === 0 ? S.model.opacity : 1]]])])
+    ];
+  }
   async function fbx() {
     const G = await garmentData(2048), png = await canvasPNG(G.tex), name = slug();
-    const F = fbxWriter(), N = F.node;
+    const F = fbxWriter(), N = F.node, dm = dogMesh(), withDog = !!(dm && (document.getElementById('expDog') || { checked: true }).checked);
     const P70 = list => N('Properties70', [], list.map(([n, t1, t2, f, ...v]) => N('P', [['S', n], ['S', t1], ['S', t2], ['S', f], ...v])));
     const geoId = 1001, modelId = 1002, matId = 1003, texId = 1004, vidId = 1005;
     // FBX wants cm by default: we declare UnitScaleFactor 100 (= metres) so the size is preserved
@@ -3543,7 +3581,7 @@ const Export = (() => {
       N('GlobalSettings', [], [N('Version', [['I', 1000]]), P70([['UpAxis', 'int', 'Integer', '', ['I', 1]], ['UpAxisSign', 'int', 'Integer', '', ['I', 1]], ['FrontAxis', 'int', 'Integer', '', ['I', 2]], ['FrontAxisSign', 'int', 'Integer', '', ['I', 1]], ['CoordAxis', 'int', 'Integer', '', ['I', 0]], ['CoordAxisSign', 'int', 'Integer', '', ['I', 1]], ['UnitScaleFactor', 'double', 'Number', '', ['D', 100]], ['OriginalUnitScaleFactor', 'double', 'Number', '', ['D', 100]]])]),
       N('Documents', [], [N('Count', [['I', 1]]), N('Document', [['L', 9999], ['S', ''], ['S', 'Scene']], [N('RootNode', [['L', 0]])])]),
       N('References', [], []),
-      N('Definitions', [], [N('Version', [['I', 100]]), N('Count', [['I', 5]]), ...[['Model', 1], ['Geometry', 1], ['Material', 1], ['Texture', 1], ['Video', 1]].map(([t, c]) => N('ObjectType', [['S', t]], [N('Count', [['I', c]])]))]),
+      N('Definitions', [], [N('Version', [['I', 100]]), N('Count', [['I', withDog ? 8 : 5]]), ...[['Model', withDog ? 2 : 1], ['Geometry', withDog ? 2 : 1], ['Material', withDog ? 2 : 1], ['Texture', 1], ['Video', 1]].map(([t, c]) => N('ObjectType', [['S', t]], [N('Count', [['I', c]])]))]),
       N('Objects', [], [
         N('Geometry', [['L', geoId], ['S', 'Prenda\u0000\u0001Geometry'], ['S', 'Mesh']], [
           N('Vertices', [['d', verts]]), N('PolygonVertexIndex', [['i', idx]]), N('GeometryVersion', [['I', 124]]),
@@ -3555,9 +3593,10 @@ const Export = (() => {
         N('Model', [['L', modelId], ['S', 'Prenda\u0000\u0001Model'], ['S', 'Mesh']], [N('Version', [['I', 232]]), P70([['Lcl Scaling', 'Lcl Scaling', '', 'A', ['D', 100], ['D', 100], ['D', 100]]]), N('Shading', [['C', 1]]), N('Culling', [['S', 'CullingOff']])]),
         N('Material', [['L', matId], ['S', 'Tela\u0000\u0001Material'], ['S', '']], [N('Version', [['I', 102]]), N('ShadingModel', [['S', 'phong']]), N('MultiLayer', [['I', 0]]), P70([['DiffuseColor', 'Color', '', 'A', ['D', 1], ['D', 1], ['D', 1]], ['Shininess', 'double', 'Number', '', ['D', (1 - S.fabric.rough) * 60]]])]),
         N('Video', [['L', vidId], ['S', 'Tela\u0000\u0001Video'], ['S', 'Clip']], [N('Type', [['S', 'Clip']]), N('Filename', [['S', name + '_tela.png']]), N('RelativeFilename', [['S', name + '_tela.png']]), N('Content', [['R', png]])]),
-        N('Texture', [['L', texId], ['S', 'Tela\u0000\u0001Texture'], ['S', '']], [N('Type', [['S', 'TextureVideoClip']]), N('Version', [['I', 202]]), N('TextureName', [['S', 'Tela\u0000\u0001Texture']]), N('Media', [['S', 'Tela\u0000\u0001Video']]), N('FileName', [['S', name + '_tela.png']]), N('RelativeFilename', [['S', name + '_tela.png']])])
+        N('Texture', [['L', texId], ['S', 'Tela\u0000\u0001Texture'], ['S', '']], [N('Type', [['S', 'TextureVideoClip']]), N('Version', [['I', 202]]), N('TextureName', [['S', 'Tela\u0000\u0001Texture']]), N('Media', [['S', 'Tela\u0000\u0001Video']]), N('FileName', [['S', name + '_tela.png']]), N('RelativeFilename', [['S', name + '_tela.png']])]),
+        ...(withDog ? dogFbx(N, P70) : [])
       ]),
-      N('Connections', [], [N('C', [['S', 'OO'], ['L', modelId], ['L', 0]]), N('C', [['S', 'OO'], ['L', geoId], ['L', modelId]]), N('C', [['S', 'OO'], ['L', matId], ['L', modelId]]), N('C', [['S', 'OP'], ['L', texId], ['L', matId], ['S', 'DiffuseColor']]), N('C', [['S', 'OO'], ['L', vidId], ['L', texId]])]),
+      N('Connections', [], [N('C', [['S', 'OO'], ['L', modelId], ['L', 0]]), N('C', [['S', 'OO'], ['L', geoId], ['L', modelId]]), N('C', [['S', 'OO'], ['L', matId], ['L', modelId]]), N('C', [['S', 'OP'], ['L', texId], ['L', matId], ['S', 'DiffuseColor']]), N('C', [['S', 'OO'], ['L', vidId], ['L', texId]]), ...(withDog ? [N('C', [['S', 'OO'], ['L', 2002], ['L', 0]]), N('C', [['S', 'OO'], ['L', 2001], ['L', 2002]]), N('C', [['S', 'OO'], ['L', 2003], ['L', 2002]])] : [])]),
       N('Takes', [], [N('Current', [['S', '']])])
     ];
     return zip([{ name: name + '.fbx', data: new Uint8Array(await F.write(roots).arrayBuffer()) }, { name: name + '_tela.png', data: png }]);
@@ -3705,7 +3744,7 @@ const Export = (() => {
       el('h3', {}, 'Modelos 3D'), el('label', { class: 'toggle' }, 'Incluir la maqueta del perro', dogChk),
       b('glb', 'GLB (glTF 2.0)', 'Prenda simulada con textura horneada en el patrón + perro. Para web, Blender, Unity, Unreal.'),
       b('obj', 'OBJ + MTL + textura (.zip)', 'Una malla por pieza del patrón con UV del patrón.'),
-      b('fbx', 'FBX 7.4 binario + textura (.zip)', 'Geometría, normales, UV y material para Maya, 3ds Max, Blender.'),
+      b('fbx', 'FBX 7.4 binario + textura (.zip)', 'Prenda con normales, UV y textura (+ perro si está marcado) para Maya, 3ds Max, Blender.'),
       el('h3', {}, 'Producción'),
       b('pdf', 'Patrón PDF a escala real (A4)', 'Ficha técnica + hojas en mosaico con márgenes, piquetes, hilo y cuadro de control de 5 cm.'),
       b('pdfl', 'Patrón PDF a escala real (Carta)', 'Igual, en papel Carta (EE. UU./México).'),
