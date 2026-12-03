@@ -375,7 +375,7 @@ body.pe-full .pe{width:auto;right:10px}
 </div>
 <div class="tips glass" id="tips" aria-live="polite"></div>
 <div class="maplegend glass" id="mapLegend" hidden><b>Mapa de ajuste</b><i style="background:linear-gradient(90deg,#1a8cf2,#26cc59 15%,#ffd91a 45%,#f21f1a)"></i><span>holgado</span><span>0–1,5 %</span><span>6 %</span><span>15 %+ tenso</span></div>
-<div class="viewhint" id="viewHint">Arrastra para girar · rueda para acercar · arrastra la tela para moverla · doble clic en la tela pone o quita un alfiler</div>
+<div class="viewhint" id="viewHint">Arrastra para girar · rueda para acercar · arrastra la tela para moverla (Ctrl: prenda completa · Alt: pieza) · doble clic en la tela pone o quita un alfiler</div>
 </div>
 <div class="modal" id="modal" hidden>
 <div class="modal-card glass">
@@ -1450,6 +1450,36 @@ class ClothSim {
     this.asleep = false; this.still = 0;
   }
   setPin(i, on) { if (on) this.pins.add(i); else this.pins.delete(i); this.setFabric(this.f); this.wake(); }
+  /* Mouse/VR grab. mode 'local' = the fabric around the point (soft falloff over the mesh, crossing seams),
+     'piece' = the whole pattern piece, 'whole' = the whole garment. The region follows the cursor incrementally,
+     so the body collision and the seams keep working while it moves and the garment stays where it is released. */
+  beginGrab(i, p, mode = 'local') {
+    const n = this.n, A = this.A, w = new Float32Array(n);
+    if (mode === 'whole') w.fill(1);
+    else if (mode === 'piece') { const pc = A.PIECE[i]; for (let j = 0; j < n; j++) if (A.PIECE[j] === pc) w[j] = 1; }
+    else {
+      if (!this._adj) { // vertex adjacency over mesh edges plus stitched partners (a grab near a seam moves both sides)
+        const nb = Array.from({ length: n }, () => []), E = this.E;
+        for (let c = 0; c < this.ne; c++) { const a = E[2 * c], b = E[2 * c + 1], l = this.Erest[c] || A.h; nb[a].push(b, l); nb[b].push(a, l); }
+        for (let k = 0; k < this.ns; k++) { nb[this.Sa[k]].push(this.Sb[k], 0); nb[this.Sb[k]].push(this.Sa[k], 0); }
+        this._adj = nb;
+      }
+      const R = Math.max(A.h * 6, (this.dogH || 0.5) * 0.12), dist = new Float32Array(n).fill(1e9), q = [i]; dist[i] = 0;
+      for (let h = 0; h < q.length; h++) { const a = q[h], L = this._adj[a]; for (let t = 0; t < L.length; t += 2) { const b = L[t], d = dist[a] + L[t + 1]; if (d < dist[b] && d < R) { dist[b] = d; q.push(b); } } }
+      for (let j = 0; j < n; j++) if (dist[j] < R) { const f = 1 - dist[j] / R; w[j] = f * f; }
+    }
+    const idx = []; for (let j = 0; j < n; j++) if (w[j] > 0.002 && this.W[j] > 0) idx.push(j);
+    const X = this.X; this.grab = { i, mode, p: p.slice(), cur: [X[i * 3], X[i * 3 + 1], X[i * 3 + 2]], off: [X[i * 3] - p[0], X[i * 3 + 1] - p[1], X[i * 3 + 2] - p[2]], idx: Int32Array.from(idx), w: Float32Array.from(idx.map(j => w[j])) };
+    this.wake();
+  }
+  grabMove(X, P, vmax) {
+    const g = this.grab, tx = g.p[0] + g.off[0], ty = g.p[1] + g.off[1], tz = g.p[2] + g.off[2];
+    let dx = tx - g.cur[0], dy = ty - g.cur[1], dz = tz - g.cur[2]; const l = Math.hypot(dx, dy, dz), mx = vmax * 0.8;
+    if (l > mx) { dx *= mx / l; dy *= mx / l; dz *= mx / l; }
+    g.cur[0] += dx; g.cur[1] += dy; g.cur[2] += dz;
+    const I = g.idx, Wg = g.w; for (let t = 0; t < I.length; t++) { const k = I[t] * 3, f = Wg[t]; X[k] += dx * f; X[k + 1] += dy * f; X[k + 2] += dz * f; P[k] += dx * f; P[k + 1] += dy * f; P[k + 2] += dz * f; }
+  }
+  grabHold(X) { const g = this.grab, k = g.i * 3; if (this.W[g.i] === 0) return; X[k] = g.cur[0]; X[k + 1] = Math.max(g.cur[1], this.thick); X[k + 2] = g.cur[2]; }
   wake() { this.asleep = false; this.still = 0; this.post = 0; }
   resew() { this.X.set(this.X0); this.P.set(this.X0); this.sewT = 0; this.wake(); }
   setSeamOpen(pairs, open) { const set = new Set(pairs.map(p => p[0] + ':' + p[1])); for (let k = 0; k < this.ns; k++) if (set.has(this.Sa[k] + ':' + this.Sb[k])) this.Son[k] = open ? 0 : (this.Skind[k] === 3 ? this.Son[k] || 0 : 1); this.wake(); }
@@ -1475,7 +1505,7 @@ class ClothSim {
         if (wind > 0) { const f = Math.abs(Nn[k] * -0.97 + Nn[k + 2] * 0.24) * (0.55 + 0.45 * Math.sin(tm * 5 + x * 17 + z * 11 + y * 7)) * wind * 4 * h2; ax = -0.97 * f; az = 0.24 * f; ay += 0.15 * f; }
         X[k] = x + vx + ax; X[k + 1] = y + vy + ay; X[k + 2] = z + vz + az;
       }
-      if (this.grab) { const g = this.grab.i * 3, t = this.grab.p, mx = this.A.h * 0.35; let dx = t[0] - X[g], dy = t[1] - X[g + 1], dz = t[2] - X[g + 2]; const l = Math.hypot(dx, dy, dz); if (l > mx) { dx *= mx / l; dy *= mx / l; dz *= mx / l; } X[g] += dx; X[g + 1] += dy; X[g + 2] += dz; }
+      if (this.grab) this.grabMove(X, P, vmax); // carry the grabbed region with the cursor (kinematically: no fling on release)
       // stretch (anisotropic by the edge direction relative to the grain)
       for (let c = 0; c < ne; c++) {
         const a = E[2 * c], b = E[2 * c + 1], wa = W[a], wb = W[b], ws = wa + wb; if (ws === 0) continue;
@@ -1507,6 +1537,7 @@ class ClothSim {
         const l = -(len - rest) / (ws + (sewing ? 2e-5 : this.seamC) / h2) / len * (sewing ? 0.5 : 1);
         X[ka] -= dx * l * wa; X[ka + 1] -= dy * l * wa; X[ka + 2] -= dz * l * wa; X[kb] += dx * l * wb; X[kb + 1] += dy * l * wb; X[kb + 2] += dz * l * wb;
       }
+      if (this.grab) this.grabHold(X); // the point under the cursor stays under the cursor
       // body collision + friction + floor
       for (let i = 0; i < n; i++) {
         if (W[i] === 0) continue; const k = i * 3;
@@ -1609,7 +1640,7 @@ class SimHost {
   }
   m_dog(m) {
     const t0 = performance.now(); this.bp = m.bp; this.q = m.q ?? this.q; if (m.garment) this.spec = m.garment; const Q = QUALITY_SIM[this.q];
-    this.dog = buildDog(this.bp, 0, 0);
+    this.dog = buildDog(this.bp, 0, 0); this.walkCache = null;
     // progressive: a coarse mesh first so the model appears immediately, then the full one
     const g0 = buildGrid(this.dog, 34); const m0 = surfaceNets(g0); this.send({ t: 'dogMesh', pos: m0.pos, nrm: m0.nrm, idx: m0.idx, lod: 0, rest: true }, [m0.pos.buffer, m0.nrm.buffer, m0.idx.buffer]);
     this.G = buildGrid(this.dog, Q.res);
@@ -1625,7 +1656,7 @@ class SimHost {
   m_garment(m) { this.spec = m; if (this.B) this.buildGarment(m); }
   buildGarment(m) {
     const t0 = performance.now(); const Q = QUALITY_SIM[this.q];
-    this.sim = null; this.gen++;
+    this.sim = null; this.gen++; this.pool = [];
     if (!m.key || (!GARMENTS[m.key] && !m.pattern)) { this.send({ t: 'garment', id: m.id, none: true }); return; }
     let pat = m.pattern; const drafted = !pat;
     if (!pat) pat = draftGarment(m.key, this.B, this.M, m.opt);
@@ -1645,39 +1676,48 @@ class SimHost {
     if (m.q !== undefined && m.q !== this.q) { this.q = m.q; if (this.bp) this.m_dog({ bp: this.bp, q: this.q }); return; }
     if (this.sim) { this.sim.wind = this.wind; this.sim.wake(); } this.wakeLoop();
   }
-  restoreDog() { this.dog = buildDog(this.bp, 0, 0); this.G = buildGrid(this.dog, QUALITY_SIM[this.q].res); if (this.sim) this.sim.G = this.G; const r = this.restMesh; if (r) this.send({ t: 'dogMesh', pos: r.pos.slice(), nrm: r.nrm.slice(), idx: r.idx.slice(), lod: 1, rest: true }); }
-  m_grab(m) { if (!this.sim) return; this.sim.grab = { i: m.i, p: m.p }; this.sim.wake(); this.wakeLoop(); }
+  restoreDog() { this.lastPh = -1; this.dog = buildDog(this.bp, 0, 0); this.G = buildGrid(this.dog, QUALITY_SIM[this.q].res); if (this.sim) this.sim.G = this.G; const r = this.restMesh; if (r) this.send({ t: 'dogMesh', pos: r.pos.slice(), nrm: r.nrm.slice(), idx: r.idx.slice(), lod: 1, rest: true }); }
+  m_grab(m) { if (!this.sim || !(m.i >= 0 && m.i < this.sim.n)) return; this.sim.dogH = this.dog ? this.dog.H : 0.5; this.sim.beginGrab(m.i, m.p, m.mode); this.wakeLoop(); }
   m_drag(m) { if (this.sim && this.sim.grab) { this.sim.grab.p = m.p; this.sim.wake(); this.wakeLoop(); } }
   m_release() { if (this.sim) { this.sim.grab = null; this.sim.wake(); this.wakeLoop(); } }
   m_pin(m) { if (this.sim) { this.sim.setPin(m.i, m.on); this.wakeLoop(); this.send({ t: 'pins', pins: [...this.sim.pins] }); } }
   m_clearPins() { if (this.sim) { for (const i of [...this.sim.pins]) this.sim.setPin(i, false); this.send({ t: 'pins', pins: [] }); this.wakeLoop(); } }
   m_resew() { if (this.sim) { this.sim.resew(); this.wakeLoop(); } }
   m_seamOpen(m) { if (!this.sim || !this.A) return; const s = this.A.seamInfo.find(x => x.id === m.id); if (!s) return; s.open = m.open; this.sim.setSeamOpen(s.pairs, m.open); this.wakeLoop(); }
-  m_ack() { this.pending = false; this.wakeLoop(); }
-  m_snapshot(m) { if (!this.sim) { this.send({ t: 'snapshot', id: m.id, X: null }); return; } this.send({ t: 'snapshot', id: m.id, X: this.sim.X.slice(), N: this.sim.N.slice(), stats: this.sim.stats() }); }
+  m_ack(m) { // the UI hands back the previous frame's buffers: reused for the next frames (no per-frame garbage)
+    if (m && m.X && this.sim && m.X.length === this.sim.n * 3) { (this.pool || (this.pool = [])).push([m.X, m.N]); if (this.pool.length > 3) this.pool.shift(); }
+    this.pending = false; this.wakeLoop();
+  }
+  frameBufs(s) { const b = this.pool && this.pool.pop(); if (b && b[0].length === s.n * 3) { b[0].set(s.X); b[1].set(s.N); return b; } return [s.X.slice(), s.N.slice()]; }
+  m_snapshot(m) { if (!this.sim) { this.send({ t: 'snapshot', id: m.id, X: null }); return; } if (m.id === 'stats') { this.send({ t: 'snapshot', id: m.id, stats: this.sim.stats() }); return; } this.send({ t: 'snapshot', id: m.id, X: this.sim.X.slice(), N: this.sim.N.slice(), stats: this.sim.stats() }); } // live statistics need no geometry copy
   wakeLoop() { if (!this.timer) this.timer = setTimeout(() => this.tick(), 0); }
   tick() {
     this.timer = 0; const t0 = performance.now(); let busy = false;
     if (this.playing && this.pose && this.dog) { // walking: the collision field follows the legs
       this.phase += (1 / 60) * (this.pose === 1 ? 5.5 : 9.5);
-      const Q = QUALITY_SIM[this.q], d = buildDog(this.bp, this.phase, this.pose === 1 ? 0.75 : 1.0);
-      this.G = buildGrid(d, Q.anim); if (this.sim) { this.sim.G = this.G; this.sim.wake(); }
-      if (!this.pending) { const mesh = surfaceNets(this.G); this.send({ t: 'dogMesh', pos: mesh.pos, nrm: mesh.nrm, idx: mesh.idx, lod: 0, rest: false }, [mesh.pos.buffer, mesh.nrm.buffer, mesh.idx.buffer]); }
+      // the gait is periodic: each of NP phases of the cycle is built once (collision field + mesh) and then reused,
+      // instead of rebuilding the posed body every tick (~18 ms) for the whole time the dog walks
+      const NP = 40, TAU = Math.PI * 2, key = this.pose + ':' + this.q, ph = ((Math.round(this.phase / TAU * NP) % NP) + NP) % NP;
+      if (!this.walkCache || this.walkCache.key !== key) this.walkCache = { key, f: [] };
+      let fr = this.walkCache.f[ph];
+      if (!fr) { const Q = QUALITY_SIM[this.q], d = buildDog(this.bp, ph / NP * TAU, this.pose === 1 ? 0.75 : 1.0), G = buildGrid(d, Q.anim); fr = this.walkCache.f[ph] = { G, mesh: surfaceNets(G) }; }
+      if (this.G !== fr.G) { this.G = fr.G; if (this.sim) { this.sim.G = this.G; this.sim.wake(); } }
+      if (!this.pending && this.lastPh !== ph) { const m = fr.mesh, pos = m.pos.slice(), nrm = m.nrm.slice(), idx = m.idx.slice(); this.send({ t: 'dogMesh', pos, nrm, idx, lod: 0, rest: false }, [pos.buffer, nrm.buffer, idx.buffer]); this.lastPh = ph; }
       busy = true;
     }
     const s = this.sim;
-    if (s && this.playing && !s.asleep) {
+    if (s && (this.playing || s.grab || s.sewT < s.sewDur) && !s.asleep) { // a grab works even while paused
       const sewing = s.sewT < s.sewDur;
       const steps = sewing ? 2 : 1; // the sewing phase runs at 2× speed so a garment is assembled in ~0.5 s
       for (let k = 0; k < steps && !s.asleep; k++) s.step(1 / 60);
       busy = true;
       if (!this.pending) {
-        const msg = { t: 'frame', X: s.X.slice(), N: s.N.slice(), asleep: s.asleep, sewing: s.sewT < s.sewDur ? s.sewT / s.sewDur : 1, ms: performance.now() - t0 };
+        const [fx, fn] = this.frameBufs(s); const msg = { t: 'frame', X: fx, N: fn, asleep: s.asleep, sewing: s.sewT < s.sewDur ? s.sewT / s.sewDur : 1, ms: performance.now() - t0 };
         const bufs = [msg.X.buffer, msg.N.buffer];
         if (this.map) { msg.strain = s.strain(new Float32Array(s.n)); bufs.push(msg.strain.buffer); }
         this.pending = true; this.send(msg, bufs);
       }
-    } else if (s && this.map && !this.pending && s.asleep && !this._mapSent) { const st = s.strain(new Float32Array(s.n)); this.pending = true; this.send({ t: 'frame', X: s.X.slice(), N: s.N.slice(), asleep: true, sewing: 1, strain: st }); this._mapSent = true; }
+    } else if (s && this.map && !this.pending && s.asleep && !this._mapSent) { const st = s.strain(new Float32Array(s.n)); this.pending = true; const [fx, fn] = this.frameBufs(s); this.send({ t: 'frame', X: fx, N: fn, asleep: true, sewing: 1, strain: st }, [fx.buffer, fn.buffer, st.buffer]); this._mapSent = true; }
     if (s && !s.asleep) this._mapSent = false;
     if (busy) this.timer = setTimeout(() => this.tick(), Math.max(0, 16 - (performance.now() - t0)));
     else this.send({ t: 'idle' });
@@ -2048,7 +2088,7 @@ const KB = [
 <li>Elige la <b>tela</b> y ajusta sus propiedades físicas.</li>
 <li>Pinta con <b>Color</b> y <b>Diseño</b>: armonías, paletas, patrones, imagen propia, logo o texto y franja reflectiva.</li>
 <li>Personaliza en Prendas: <b>cuello</b> (alto, solapa de abrigo o piel sintética), <b>capucha</b>, <b>capa encima</b> y <b>puños y bordes</b> en color Detalle. En Diseño eliges la <b>textura de la tela</b> (acolchado, pana, tweed, punto, mezclilla…).</li>
-<li>Arrastra la tela con el ratón para acomodarla; si jalas demasiado, el estudio la suelta para que no se rompa. Doble clic pone o quita un <b>alfiler</b>.</li>
+<li>Arrastra la tela con el ratón para acomodarla: la zona que agarras sigue al cursor y se queda donde la sueltas. Con <b>Ctrl</b> (⌘ en Mac) mueves la prenda completa y con <b>Alt</b> la pieza del patrón (capucha, capa, cuello). Con la simulación en pausa la tela se queda exactamente donde la dejas. Doble clic pone o quita un <b>alfiler</b>.</li>
 <li>Prueba <b>Caminar</b> o <b>Trotar</b> y el <b>viento</b> para ver cómo se mueve.</li>
 </ol>
 <h3>Qué es real en la simulación</h3>
@@ -2372,7 +2412,7 @@ gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, t, 0
 gl.bindFramebuffer(gl.FRAMEBUFFER, null);
 }
 upload(obj, pos, nrm, uv, idx, dynamic, trim) {
-const gl = this.gl, usage = dynamic ? gl.DYNAMIC_DRAW : gl.STATIC_DRAW;
+const gl = this.gl, usage = dynamic ? gl.DYNAMIC_DRAW : gl.STATIC_DRAW; this.shadowDirty = true;
 gl.bindVertexArray(obj.vao);
 gl.bindBuffer(gl.ARRAY_BUFFER, obj.pos); gl.bufferData(gl.ARRAY_BUFFER, pos, usage); gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
 gl.bindBuffer(gl.ARRAY_BUFFER, obj.nrm); gl.bufferData(gl.ARRAY_BUFFER, nrm, usage); gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 0, 0);
@@ -2385,7 +2425,7 @@ if (idx) { gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, obj.idx); gl.bufferData(gl.ELE
 gl.bindVertexArray(null);
 }
 updateDynamic(obj, pos, nrm) {
-const gl = this.gl;
+const gl = this.gl; this.shadowDirty = true;
 gl.bindBuffer(gl.ARRAY_BUFFER, obj.pos); gl.bufferSubData(gl.ARRAY_BUFFER, 0, pos);
 gl.bindBuffer(gl.ARRAY_BUFFER, obj.nrm); gl.bufferSubData(gl.ARRAY_BUFFER, 0, nrm);
 }
@@ -2493,12 +2533,17 @@ ctx.putImageData(img, 0, 0); return c;
 }
 render(R) {
 const gl = this.gl, c = this.canvas;
-if (!R.keepShadow) {
+// the shadow map only changes when a mesh moved or the light framing changed: orbiting/zooming reuses it
+const sk = (R.cloth ? 1 : 0) + ':' + this.cloth.count + ':' + this.shadowSize, S0 = this.lastSVP;
+let same = !this.shadowDirty && S0 && this.lastSK === sk; if (same) for (let k = 0; k < 16; k++) if (Math.abs(S0[k] - R.SVP[k]) > 1e-7) { same = false; break; }
+if (!R.keepShadow && !same) {
+this.shadowDirty = false; this.lastSVP = Float32Array.from(R.SVP); this.lastSK = sk;
 gl.bindFramebuffer(gl.FRAMEBUFFER, this.shadowFbo); gl.viewport(0, 0, this.shadowSize, this.shadowSize);
 gl.clear(gl.DEPTH_BUFFER_BIT); gl.enable(gl.DEPTH_TEST); gl.disable(gl.BLEND); gl.disable(gl.CULL_FACE);
 gl.useProgram(this.pDepth.p); gl.uniformMatrix4fv(this.pDepth.u.uVP, false, R.SVP);
 gl.enable(gl.POLYGON_OFFSET_FILL); gl.polygonOffset(1.5, 2.0);
-if (this.dog.count) { gl.bindVertexArray(this.dog.vao); gl.drawElements(gl.TRIANGLES, this.dog.count, gl.UNSIGNED_INT, 0); }
+const SD = (this.dogLow && this.dogLow.count && !this.dogAnim) ? this.dogLow : this.dog; // the shadow does not need the full-resolution body
+if (SD.count) { gl.bindVertexArray(SD.vao); gl.drawElements(gl.TRIANGLES, SD.count, gl.UNSIGNED_INT, 0); }
 if (this.cloth.count && R.cloth) { gl.bindVertexArray(this.cloth.vao); gl.drawElements(gl.TRIANGLES, this.cloth.count, gl.UNSIGNED_INT, 0); }
 gl.disable(gl.POLYGON_OFFSET_FILL);
 }
@@ -2608,7 +2653,7 @@ const QUALITY = [ // render side; mesh/simulation resolution lives in QUALITY_SI
 { dpr: 1.5, shadow: 2048 },
 { dpr: 2, shadow: 2048 }
 ];
-let qMode = 'auto', qLevel = 1;
+let qMode = 'auto', qLevel = 1, simLevel = 1; // qLevel: rendering (auto-tuned) · simLevel: cloth/body resolution (only changed by the user)
 let renderer, dog, cloth = null, measures = null, measuresM = null, pattern = null;
 let playing = true, wire = false, spin = false, animPhase = 0;
 const cam = { th: 0.85, ph: 0.26, dist: 2, tgt: [0, 0.3, 0], fov: 32 * Math.PI / 180, goal: null };
@@ -2618,14 +2663,20 @@ function toast(msg) { const t = $('#toast'); t.textContent = msg; t.classList.ad
 function openModal(node) { const b = $('#modalBody'); b.innerHTML = ''; b.append(node); $('#modal').hidden = false; $('#modalClose').focus(); }
 function closeModal() { $('#modal').hidden = true; }
 const hist = { stack: [], i: -1, t: 0 };
-function snapshot() { return JSON.stringify(S); }
+/* undo history: uploaded images (base64, up to ~1 MB) are kept once and referenced, instead of being copied into every one of the 80 history states */
+const imgRefs = new Map(), imgIds = new Map(); let imgSeq = 0;
+function refImg(v) { let id = imgIds.get(v); if (!id) { id = '@img' + (++imgSeq); imgIds.set(v, id); imgRefs.set(id, v); } return id; }
+function snapshot() { return JSON.stringify(S, (k, v) => typeof v === 'string' && v.length > 2048 && v.startsWith('data:') ? refImg(v) : v); }
+let storeT = 0;
+addEventListener('pagehide', () => { if (storeT) { clearTimeout(storeT); store.set('dfs.current', S); } });
+function storeCurrentSoon() { clearTimeout(storeT); storeT = setTimeout(() => (window.requestIdleCallback || (f => f()))(() => store.set('dfs.current', S)), 700); } // autosave off the interaction path
 function commit(now) {
 clearTimeout(hist.t);
-const go = () => { const s = snapshot(); if (hist.stack[hist.i] === s) return; hist.stack = hist.stack.slice(0, hist.i + 1); hist.stack.push(s); if (hist.stack.length > 80) hist.stack.shift(); hist.i = hist.stack.length - 1; store.set('dfs.current', S); };
+const go = () => { const s = snapshot(); if (hist.stack[hist.i] === s) return; hist.stack = hist.stack.slice(0, hist.i + 1); hist.stack.push(s); if (hist.stack.length > 80) hist.stack.shift(); hist.i = hist.stack.length - 1; storeCurrentSoon(); };
 if (now) go(); else hist.t = setTimeout(go, 400);
 }
 function restore(json) {
-const prev = S; S = migrate(JSON.parse(json));
+const prev = S; S = migrate(JSON.parse(json, (k, v) => typeof v === 'string' && v.startsWith('@img') && imgRefs.has(v) ? imgRefs.get(v) : v));
 const dogChanged = JSON.stringify(prev.dog) !== JSON.stringify(S.dog);
 const gChanged = dogChanged || prev.garment !== S.garment || JSON.stringify(prev.g) !== JSON.stringify(S.g) || JSON.stringify(prev.customPattern) !== JSON.stringify(S.customPattern);
 if (prev.patImg !== S.patImg) loadPatImg(S.patImg);
@@ -2651,7 +2702,7 @@ const url = URL.createObjectURL(new Blob([src], { type: 'text/javascript' }));
 const w = new Worker(url); URL.revokeObjectURL(url);
 w.onmessage = e => onSim(e.data);
 w.onerror = e => { console.error('Worker:', e.message || e); if (simMode === 'worker') { toast('Simulación en modo compatible'); fallbackSim(); } };
-simHost = { post: m => w.postMessage(m), worker: w }; simMode = 'worker';
+simHost = { post: (m, tr) => w.postMessage(m, tr || []), worker: w }; simMode = 'worker';
 } catch (e) { fallbackSim(); }
 }
 function fallbackSim() {
@@ -2662,7 +2713,7 @@ const clone = typeof structuredClone === 'function' ? structuredClone : (o => JS
 simHost = { post: m => host.on(clone(m)) };
 if (dog) rebuildDog();
 }
-function simPost(m) { if (simHost) simHost.post(m); }
+function simPost(m, tr) { if (simHost) simHost.post(m, tr); }
 function garmentSpec() { return { id: ++garmentId, key: S.garment, opt: S.g, fabric: S.fabric, extra: allFabrics(), pattern: S.customPattern || null }; }
 function simParams() { simPost({ t: 'params', wind: S.sim.wind, pose: S.sim.pose, playing, map: S.sim.map, selfAll: !!S.sim.selfAll }); }
 function sendFabric() { simPost({ t: 'fabric', fabric: S.fabric, extra: allFabrics() }); if (cloth) { renderer.setWeaves(cloth); } markDirty(); }
@@ -2688,8 +2739,11 @@ cloth = { n: T.nv, X: m.X, N: m.N, UV: T.uv, idx: T.tris, trim: T.trim, piece: T
 renderer.setCloth(cloth); simAwake = true; simStats = null; renderStats(); markDirty();
 if (window.PatternEditor) PatternEditor.refresh();
 } else if (m.t === 'frame') {
-if (cloth && m.X.length === cloth.n * 3) { cloth.X = m.X; cloth.N = m.N; if (m.strain) cloth.strain = m.strain; renderer.updateCloth(cloth); newFrame = true; cloth.sewing = m.sewing; }
-simPost({ t: 'ack' }); simAwake = !m.asleep;
+simFrames++;
+let back = null;
+if (cloth && m.X.length === cloth.n * 3) { const oX = cloth.X, oN = cloth.N; cloth.X = m.X; cloth.N = m.N; if (m.strain) cloth.strain = m.strain; renderer.updateCloth(cloth); newFrame = true; cloth.sewing = m.sewing; if (simMode === 'worker' && oX && oX.length === m.X.length && oX.buffer.byteLength && oX !== m.X) back = [oX, oN]; }
+if (back) simPost({ t: 'ack', X: back[0], N: back[1] }, [back[0].buffer, back[1].buffer]); else simPost({ t: 'ack' }); // the previous frame's buffers go back to the worker for reuse
+simAwake = !m.asleep;
 if (m.asleep || performance.now() - statFrames > 1500) { statFrames = performance.now(); simPost({ t: 'snapshot', id: 'stats' }); } // live fit statistics, refreshed every ~1.5 s while the cloth moves
 } else if (m.t === 'pins') { if (cloth) cloth.pins = new Set(m.pins); markDirty(); }
 else if (m.t === 'idle') simAwake = false;
@@ -2704,7 +2758,7 @@ const b = dog.bounds, cx = (b.min[0] + b.max[0]) / 2;
 renderer.setFloor(cx, 0, Math.max(b.max[0] - b.min[0], dog.H) * 2.6);
 const key = S.breedId + ':' + S.dog.h.toFixed(2) + ':' + S.dog.len.toFixed(2);
 if (key !== lastBreedFit) { fitCamera(); lastBreedFit = key; }
-simPost({ t: 'dog', bp: S.dog, q: qLevel, garment: garmentSpec() });
+simPost({ t: 'dog', bp: S.dog, q: simLevel, garment: garmentSpec() });
 markDirty();
 }
 function rebuildGarment() {
@@ -2770,7 +2824,7 @@ pins: null
 if (cloth && cloth.pins.size && !forPhoto) { const a = []; for (const i of cloth.pins) if (!cloth.fixed.has(i)) a.push(cloth.X[i * 3], cloth.X[i * 3 + 1], cloth.X[i * 3 + 2]); if (a.length) R.pins = new Float32Array(a); }
 renderer.render(R);
 }
-let last = performance.now(), fpsAcc = 0, fpsN = 0, fpsT = 0, autoT = 0, autoN = 0, autoDone = false, frameN = 0, rendered = 0, drawMs = 0, xrActive = false;
+let renderedTotal = 0, simFrames = 0, last = performance.now(), fpsAcc = 0, fpsN = 0, fpsT = 0, autoT = 0, autoN = 0, autoDone = false, frameN = 0, rendered = 0, drawMs = 0, xrActive = false;
 function frame(now) {
 const dt = Math.min((now - last) / 1000, 0.05); last = now; frameN++;
 let moving = false;
@@ -2778,20 +2832,28 @@ if (spin) { cam.th += dt * 0.45; moving = true; }
 if (cam.goal) { moving = true; cam.th += (cam.goal[0] - cam.th) * Math.min(1, dt * 7); cam.ph += (cam.goal[1] - cam.ph) * Math.min(1, dt * 7); if (Math.abs(cam.goal[0] - cam.th) < 1e-3 && Math.abs(cam.goal[1] - cam.ph) < 1e-3) cam.goal = null; }
 // render on demand: only when the cloth moved, the camera moved or the UI changed something
 const need = dog && (newFrame || moving || drag || dirtyFrames > 0 || renderer.instDirty);
-if (need && !xrActive) { const t0 = performance.now(); draw(false); newFrame = false; if (dirtyFrames > 0) dirtyFrames--; drawMs = drawMs * 0.9 + (performance.now() - t0) * 0.1; rendered++; }
+if (need && !xrActive) { const t0 = performance.now(); draw(false); newFrame = false; if (dirtyFrames > 0) dirtyFrames--; drawMs = drawMs * 0.9 + (performance.now() - t0) * 0.1; rendered++; renderedTotal++; }
 fpsAcc += dt; fpsN++;
 if (fpsAcc > 0.5) { $('#fps').textContent = rendered ? Math.round(rendered / fpsAcc) + ' fps' : (simAwake ? '— fps' : 'en reposo'); fpsAcc = 0; fpsN = 0; rendered = 0; }
 if (qMode === 'auto' && !autoDone && need && !xrActive && frameN > 30) { autoT += dt; autoN++; if (autoN >= 90) { const avg = autoT / autoN; autoDone = true; if (avg > 1 / 28 && qLevel > 0) setQuality(0, true); else if (avg < 1 / 55 && drawMs < 6 && qLevel < 2 && simMode === 'worker' && (navigator.hardwareConcurrency || 2) >= 8) setQuality(2, true); } }
 requestAnimationFrame(frame);
 }
-function setQuality(l, auto) { const up = l > qLevel; qLevel = l; renderer.setShadowSize(QUALITY[l].shadow); simPost({ t: 'params', q: l }); markDirty(); if (auto) toast(up ? 'Calidad ajustada a Alta: tu equipo va sobrado' : 'Calidad ajustada a Baja para tu equipo'); }
+function setQuality(l, auto) { const up = l > qLevel; qLevel = l; renderer.setShadowSize(QUALITY[l].shadow); if (!auto && l !== simLevel) { simLevel = l; simPost({ t: 'params', q: l }); } markDirty(); /* the automatic adjustment only touches rendering: re-meshing would rebuild the garment under the user's hands (it reaches the simulation at the next dog/garment rebuild) */ if (auto) toast(up ? 'Calidad ajustada a Alta: tu equipo va sobrado' : 'Calidad ajustada a Baja para tu equipo'); }
 const ptrs = new Map(); let drag = null, pinchD = 0;
 function canvasXY(e) { const r = renderer.canvas.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; }
 function project(x, y, z) { const w = VP[3] * x + VP[7] * y + VP[11] * z + VP[15]; if (w <= 0) return null; const c = renderer.canvas; return [((VP[0] * x + VP[4] * y + VP[8] * z + VP[12]) / w * 0.5 + 0.5) * c.clientWidth, (1 - ((VP[1] * x + VP[5] * y + VP[9] * z + VP[13]) / w * 0.5 + 0.5)) * c.clientHeight, w]; }
-function pick(mx, my) {
-if (!cloth || !VP) return -1; let best = -1, bw = 1e9; const X = cloth.X, r2 = 20 * 20;
-for (let i = 0; i < cloth.n; i++) { const p = project(X[i * 3], X[i * 3 + 1], X[i * 3 + 2]); if (!p) continue; const d = (p[0] - mx) ** 2 + (p[1] - my) ** 2; if (d < r2 && p[2] < bw) { bw = p[2]; best = i; } }
-return best;
+function hiddenByDog(x, y, z) { // is the cloth point behind the dog's body as seen from the camera? (sphere tracing the body field)
+if (!dog || !dog.prims) return false;
+let dx = x - eye[0], dy = y - eye[1], dz = z - eye[2]; const L = Math.hypot(dx, dy, dz); dx /= L; dy /= L; dz /= L;
+for (let t = 0, it = 0; it < 96 && t < L - 0.012; it++) { const d = sdfDog(dog, eye[0] + dx * t, eye[1] + dy * t, eye[2] + dz * t); if (d < -0.002) return true; t += Math.max(d, 0.004); }
+return false;
+}
+function pick(mx, my) { // nearest visible cloth vertex under the cursor (cloth hidden behind the dog is not grabbed)
+if (!cloth || !VP) return -1; const X = cloth.X, r2 = 20 * 20, cand = [];
+for (let i = 0; i < cloth.n; i++) { const p = project(X[i * 3], X[i * 3 + 1], X[i * 3 + 2]); if (!p) continue; const d = (p[0] - mx) ** 2 + (p[1] - my) ** 2; if (d < r2) cand.push([p[2] + Math.sqrt(d) * cam.dist * 0.0004, i]); }
+cand.sort((a, b) => a[0] - b[0]);
+for (let k = 0; k < cand.length && k < 12; k++) { const i = cand[k][1]; if (!hiddenByDog(X[i * 3], X[i * 3 + 1], X[i * 3 + 2])) return i; }
+return -1;
 }
 function rayAt(mx, my) {
 const c = renderer.canvas, nx = mx / c.clientWidth * 2 - 1, ny = 1 - my / c.clientHeight * 2, inv = M4.inv(VP);
@@ -2807,18 +2869,21 @@ c.setPointerCapture(e.pointerId); ptrs.set(e.pointerId, canvasXY(e)); hideHint()
 if (ptrs.size === 2) { const [a, b] = [...ptrs.values()]; pinchD = Math.hypot(a[0] - b[0], a[1] - b[1]); if (drag && drag.kind === 'grab') releaseGrab(); drag = { kind: 'pinch' }; return; }
 const [mx, my] = canvasXY(e);
 if (e.button === 2 || e.shiftKey) { drag = { kind: 'pan', x: mx, y: my }; return; }
+if (e.button !== 0 && e.pointerType === 'mouse') return;
 const i = pick(mx, my);
 if (i >= 0 && !cloth.pins.has(i)) {
 const p = [cloth.X[i * 3], cloth.X[i * 3 + 1], cloth.X[i * 3 + 2]];
 const n = [cam.tgt[0] - eye[0], cam.tgt[1] - eye[1], cam.tgt[2] - eye[2]], nl = Math.hypot(...n);
-drag = { kind: 'grab', i, p0: p, n: [n[0] / nl, n[1] / nl, n[2] / nl] };
-simPost({ t: 'grab', i, p: p.slice() }); c.style.cursor = 'grabbing';
+const mode = grabMode(e); // drag = the fabric around the point · Alt = the whole pattern piece · Ctrl/⌘ = the whole garment
+drag = { kind: 'grab', i, p0: p, n: [n[0] / nl, n[1] / nl, n[2] / nl], mode };
+simPost({ t: 'grab', i, p: p.slice(), mode }); c.style.cursor = 'grabbing'; simAwake = true;
+if (mode !== 'local') toast(mode === 'whole' ? 'Moviendo la prenda completa' : 'Moviendo la pieza: ' + ((cloth.pieces[cloth.piece[i]] || {}).name || ''));
 } else drag = { kind: 'orbit', x: mx, y: my };
 });
 c.addEventListener('pointermove', e => {
 const [mx, my] = canvasXY(e);
 if (ptrs.has(e.pointerId)) ptrs.set(e.pointerId, [mx, my]);
-if (!drag) { c.style.cursor = cloth && pick(mx, my) >= 0 ? 'grab' : 'default'; return; }
+if (!drag) { hoverXY = [mx, my, e.ctrlKey || e.metaKey || e.altKey]; if (!hoverRaf) hoverRaf = requestAnimationFrame(hoverCursor); return; }
 if (drag.kind === 'pinch' && ptrs.size === 2) { const [a, b] = [...ptrs.values()]; const d = Math.hypot(a[0] - b[0], a[1] - b[1]); if (pinchD > 0) cam.dist = clamp(cam.dist * pinchD / d, dog.H * 0.8, dog.H * 12); pinchD = d; return; }
 if (drag.kind === 'orbit') { cam.th += (mx - drag.x) * 0.008; cam.ph = clamp(cam.ph + (my - drag.y) * 0.006, -0.05, 1.5); drag.x = mx; drag.y = my; cam.goal = null; }
 else if (drag.kind === 'pan') {
@@ -2829,13 +2894,14 @@ const [o, d] = rayAt(mx, my); const n = drag.n, p0 = drag.p0;
 const den = d[0] * n[0] + d[1] * n[1] + d[2] * n[2]; if (Math.abs(den) < 1e-6) return;
 const t = ((p0[0] - o[0]) * n[0] + (p0[1] - o[1]) * n[1] + (p0[2] - o[2]) * n[2]) / den;
 let gp = [o[0] + d[0] * t, Math.max(o[1] + d[1] * t, 0.003), o[2] + d[2] * t];
-const lim = dog.H * 0.3, ox = gp[0] - p0[0], oy = gp[1] - p0[1], oz = gp[2] - p0[2], ol = Math.hypot(ox, oy, oz);
-if (ol > lim) gp = [p0[0] + ox / ol * lim, p0[1] + oy / ol * lim, p0[2] + oz / ol * lim]; // can't yank the garment off the dog
+const lim = dog.H * 1.6, ox = gp[0] - p0[0], oy = gp[1] - p0[1], oz = gp[2] - p0[2], ol = Math.hypot(ox, oy, oz);
+if (ol > lim) gp = [p0[0] + ox / ol * lim, p0[1] + oy / ol * lim, p0[2] + oz / ol * lim]; // keeps the garment inside the studio
 simPost({ t: 'drag', p: gp });
 }
 });
 const end = e => { ptrs.delete(e.pointerId); if (drag && drag.kind === 'grab') releaseGrab(); if (ptrs.size === 0) drag = null; c.style.cursor = 'default'; };
-c.addEventListener('pointerup', end); c.addEventListener('pointercancel', end);
+c.addEventListener('pointerup', end); c.addEventListener('pointercancel', end); c.addEventListener('lostpointercapture', e => { if (ptrs.has(e.pointerId)) end(e); });
+window.addEventListener('blur', () => { ptrs.clear(); if (drag && drag.kind === 'grab') releaseGrab(); drag = null; c.style.cursor = 'default'; }); // never leave a grab stuck on
 let lastTap = 0, lastTapXY = [0, 0];
 c.addEventListener('pointerup', e => { if (e.pointerType !== 'touch') return; const now = performance.now(), xy = canvasXY(e); if (now - lastTap < 320 && Math.hypot(xy[0] - lastTapXY[0], xy[1] - lastTapXY[1]) < 25) { const i = pick(xy[0], xy[1]); if (i >= 0) toast(togglePin(i) ? 'Alfiler puesto' : 'Alfiler quitado'); lastTap = 0; } else { lastTap = now; lastTapXY = xy; } });
 c.addEventListener('dblclick', e => { if (matchMedia('(pointer:coarse)').matches) return;
@@ -2844,7 +2910,13 @@ const on = togglePin(i); toast(on ? 'Alfiler puesto' : 'Alfiler quitado');
 });
 c.addEventListener('wheel', e => { e.preventDefault(); hideHint(); cam.dist = clamp(cam.dist * Math.exp(e.deltaY * 0.0012), dog.H * 0.8, dog.H * 12); }, { passive: false });
 }
-function releaseGrab() { if (!drag || drag.kind !== 'grab') return; simPost({ t: 'release' }); drag = null; }
+function releaseGrab() { if (!drag || drag.kind !== 'grab') return; simPost({ t: 'release' }); drag = null; markDirty(2); }
+function grabMode(e) { return e.ctrlKey || e.metaKey ? 'whole' : e.altKey ? 'piece' : 'local'; }
+let hoverXY = null, hoverRaf = 0;
+function hoverCursor() { // cursor feedback at most once per frame (picking projects every cloth vertex)
+hoverRaf = 0; if (!hoverXY || drag) return; const c = renderer.canvas, on = cloth && pick(hoverXY[0], hoverXY[1]) >= 0;
+c.style.cursor = on ? (hoverXY[2] ? 'move' : 'grab') : 'default';
+}
 function togglePin(i) { const on = !cloth.pins.has(i); if (on) cloth.pins.add(i); else cloth.pins.delete(i); simPost({ t: 'pin', i, on }); markDirty(); return on; }
 function ctl(parent, o) {
 const id = 'c_' + Math.random().toString(36).slice(2, 8);
@@ -3116,7 +3188,7 @@ for (const k of KB) nav.append(el('button', { 'data-id': k.id, onclick: () => sh
 const wrap = el('div', { class: 'guide' }, nav, art); openModal(wrap); show(start || KB[0].id);
 }
 function keysModal() {
-const rows = [['Espacio', 'Pausar / reanudar simulación'], ['R', 'Reiniciar tela'], ['W', 'Ver malla'], ['A', 'Girar 360°'], ['F', 'Foto'], ['1 – 5', 'Vistas: 3/4, lado, frente, arriba, atrás'], ['Ctrl + Z / Ctrl + Y', 'Deshacer / rehacer'], ['Ctrl + S', 'Guardar proyecto'], ['Arrastrar', 'Girar la cámara o mover la tela'], ['Shift + arrastrar / clic derecho', 'Desplazar la cámara'], ['Doble clic en la tela', 'Poner o quitar alfiler'], ['Rueda', 'Acercar / alejar'], ['Esc', 'Cerrar ventana']];
+const rows = [['Espacio', 'Pausar / reanudar simulación'], ['R', 'Reiniciar tela'], ['W', 'Ver malla'], ['A', 'Girar 360°'], ['F', 'Foto'], ['1 – 5', 'Vistas: 3/4, lado, frente, arriba, atrás'], ['Ctrl + Z / Ctrl + Y', 'Deshacer / rehacer'], ['Ctrl + S', 'Guardar proyecto'], ['Arrastrar', 'Girar la cámara o mover la tela'], ['Ctrl / ⌘ + arrastrar la tela', 'Mover la prenda completa'], ['Alt + arrastrar la tela', 'Mover una pieza del patrón'], ['Shift + arrastrar / clic derecho', 'Desplazar la cámara'], ['Doble clic en la tela', 'Poner o quitar alfiler'], ['Rueda', 'Acercar / alejar'], ['Esc', 'Cerrar ventana']];
 const g = el('div', { class: 'keys' }); for (const [k, v] of rows) g.append(el('span', {}, ...k.split(' ').map(p => ['/', '+', '–'].includes(p) ? ' ' + p + ' ' : el('kbd', {}, p))), el('span', {}, v));
 openModal(el('div', {}, el('h2', {}, 'Atajos de teclado'), g));
 }
@@ -3173,8 +3245,8 @@ document.querySelectorAll('.seg button').forEach(b => b.onclick = () => setView(
 $('#wireBtn').onclick = () => { wire = !wire; $('#wireBtn').classList.toggle('on', wire); };
 $('#mapBtn').onclick = () => { S.sim.map = S.sim.map ? 0 : 1; $('#mapBtn').classList.toggle('on', !!S.sim.map); $('#mapLegend').hidden = !S.sim.map; simParams(); markDirty(); commit(); };
 $('#photoBtn').onclick = photo;
-$('#quality').onchange = e => { qMode = e.target.value; if (qMode !== 'auto') setQuality(+qMode); };
-$('#patImg').onchange = e => { const f = e.target.files[0]; if (!f) return; readImage(f, img => { const c = downscale(img, 512); S.patImg = c.toDataURL('image/png'); renderer.setTexture('img', downscale(img, 1024)); patImgLoaded = true; S.pattern = 12; buildDesign(); commit(true); toast('Imagen aplicada como estampado'); }); e.target.value = ''; };
+$('#quality').onchange = e => { qMode = e.target.value; if (qMode !== 'auto') setQuality(+qMode); else { autoDone = false; autoN = 0; autoT = 0; if (simLevel !== 1) { simLevel = 1; simPost({ t: 'params', q: 1 }); } } };
+$('#patImg').onchange = e => { const f = e.target.files[0]; if (!f) return; readImage(f, img => { const c = downscale(img, 512); S.patImg = c.toDataURL('image/jpeg', 0.9); /* prints need no alpha: ~5× smaller than PNG */ renderer.setTexture('img', downscale(img, 1024)); patImgLoaded = true; S.pattern = 12; buildDesign(); commit(true); toast('Imagen aplicada como estampado'); }); e.target.value = ''; };
 $('#decalTextBtn').onclick = () => { const t = $('#decalText').value.trim(); if (!t) { toast('Escribe un texto primero'); return; } Object.assign(S.decal, { kind: 'text', text: t, font: $('#decalFont').value, color: $('#decalColor').value, on: true }); refreshDecalTex(); buildDesign(); refreshTips(); commit(true); };
 $('#decalColor').oninput = () => { if (S.decal.kind === 'text') { S.decal.color = $('#decalColor').value; refreshDecalTex(); } };
 $('#decalColor').onchange = () => { refreshTips(); commit(); };
@@ -3209,7 +3281,7 @@ else if (k === 'm') $('#mapBtn').click();
 else if (k >= '1' && k <= '5') setView(+k - 1);
 });
 window.addEventListener('resize', () => markDirty(2));
-for (const ev of ['input', 'change', 'click', 'keydown', 'wheel', 'pointerdown', 'pointermove']) document.addEventListener(ev, () => markDirty(ev === 'pointermove' ? 1 : 3), { passive: true, capture: true });
+for (const ev of ['input', 'change', 'click', 'keydown', 'wheel', 'pointerdown']) document.addEventListener(ev, () => markDirty(3), { passive: true, capture: true }); // mouse moves over the interface no longer repaint the 3D view (camera drags request their own frames)
 }
 /* ================= 2D pattern editor =================
 Works on the same pattern object the simulator sews. Every edit (points, curves, seams, scaling,
@@ -3848,6 +3920,7 @@ const VR = (() => {
 window.VR = VR;
 
 function deepMerge(a, b) { for (const [k, v] of Object.entries(b)) { if (v && typeof v === 'object' && !Array.isArray(v) && a[k] && typeof a[k] === 'object') deepMerge(a[k], v); else a[k] = v; } return a; }
+if (/[?&]dfstest\b/.test(location.search)) window.__dfsTest = { cloth: () => cloth, project: (x, y, z) => project(x, y, z), pick: (x, y) => pick(x, y), awake: () => simAwake, canvas: () => renderer.canvas, stats: () => ({ drawMs, rendered: renderedTotal, simFrames }) };
 window.__cam = (th, ph, zoom) => { cam.th = th; cam.ph = ph; cam.goal = null; spin = false; if (zoom) { fitCamera(); cam.dist /= zoom; } markDirty(4); };
 window.DogStudio = {
 get state() { return JSON.parse(JSON.stringify(S)); },
