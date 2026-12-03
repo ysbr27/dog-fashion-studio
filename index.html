@@ -1085,7 +1085,7 @@ function draftGarment(key, B, M, opt) {
   function neckBand(segs, kind, open) {
     // segs: [[piece, fromPt, toPt]] in ring order starting at the ventral centre
     let total = 0; const lens = segs.map(([pc, f, t]) => { const l = plLength(rangePolyline(pc, f.id, t.id) || [[0, 0], [0, 0]]); total += l; return l; });
-    const shrink = kind === 'band' ? 0.96 : kind === 'turtle' ? 0.93 : 1.0; // rib bands are cut shorter and stretched when sewn
+    const shrink = kind === 'band' ? 0.98 : kind === 'turtle' ? 0.98 : kind === 'wide' ? 1.02 : 1.0; // a fold-over collar wraps a slightly longer line than the neckline it is sewn to // a turtleneck cut much shorter cannot be stretched closed on narrow necks // rib bands are cut shorter and stretched when sewn
     const Lb = total * shrink, h = kind === 'turtle' ? hb * 2.6 : kind === 'stand' ? hb * 1.4 : kind === 'fur' ? hb * 1.5 : kind === 'wide' ? hb * 2.4 : hb;
     const bottom = [P2(0, 0)]; let acc = 0; for (let i = 0; i < segs.length - 1; i++) { acc += lens[i]; bottom.push(P2(Lb * acc / total, 0)); } bottom.push(P2(Lb, 0));
     const tr = P2(Lb, h), tl = P2(0, h);
@@ -1458,12 +1458,7 @@ class ClothSim {
     if (mode === 'whole') w.fill(1);
     else if (mode === 'piece') { const pc = A.PIECE[i]; for (let j = 0; j < n; j++) if (A.PIECE[j] === pc) w[j] = 1; }
     else {
-      if (!this._adj) { // vertex adjacency over mesh edges plus stitched partners (a grab near a seam moves both sides)
-        const nb = Array.from({ length: n }, () => []), E = this.E;
-        for (let c = 0; c < this.ne; c++) { const a = E[2 * c], b = E[2 * c + 1], l = this.Erest[c] || A.h; nb[a].push(b, l); nb[b].push(a, l); }
-        for (let k = 0; k < this.ns; k++) { nb[this.Sa[k]].push(this.Sb[k], 0); nb[this.Sb[k]].push(this.Sa[k], 0); }
-        this._adj = nb;
-      }
+      if (!this._adj) this.buildAdj();
       const R = Math.max(A.h * 6, (this.dogH || 0.5) * 0.12), dist = new Float32Array(n).fill(1e9), q = [i]; dist[i] = 0;
       for (let h = 0; h < q.length; h++) { const a = q[h], L = this._adj[a]; for (let t = 0; t < L.length; t += 2) { const b = L[t], d = dist[a] + L[t + 1]; if (d < dist[b] && d < R) { dist[b] = d; q.push(b); } } }
       for (let j = 0; j < n; j++) if (dist[j] < R) { const f = 1 - dist[j] / R; w[j] = f * f; }
@@ -1480,6 +1475,18 @@ class ClothSim {
     const I = g.idx, Wg = g.w; for (let t = 0; t < I.length; t++) { const k = I[t] * 3, f = Wg[t]; X[k] += dx * f; X[k + 1] += dy * f; X[k + 2] += dz * f; P[k] += dx * f; P[k + 1] += dy * f; P[k + 2] += dz * f; }
   }
   grabHold(X) { const g = this.grab, k = g.i * 3; if (this.W[g.i] === 0) return; X[k] = g.cur[0]; X[k + 1] = Math.max(g.cur[1], this.thick); X[k + 2] = g.cur[2]; }
+  buildAdj() { // vertex adjacency over mesh edges (with rest length) plus stitched partners (length 0)
+    const n = this.n, nb = Array.from({ length: n }, () => []), E = this.E;
+    for (let c = 0; c < this.ne; c++) { const a = E[2 * c], b = E[2 * c + 1], l = this.Erest[c] || this.A.h; nb[a].push(b, l); nb[b].push(a, l); }
+    for (let k = 0; k < this.ns; k++) { nb[this.Sa[k]].push(this.Sb[k], 0); nb[this.Sb[k]].push(this.Sa[k], 0); }
+    this._adj = nb;
+  }
+  buildMates() { // every stitch partner of each vertex (corners where three pieces meet have several)
+    const n = this.n;
+    const L = Array.from({ length: n }, () => []); for (let m = 0; m < this.ns; m++) { const a2 = this.Sa[m], b2 = this.Sb[m]; if (!L[a2].includes(b2)) L[a2].push(b2); if (!L[b2].includes(a2)) L[b2].push(a2); }
+    for (let v = 0; v < n; v++) for (let t = 0; t < L[v].length; t++) for (const w of L[L[v][t]]) if (w !== v && !L[v].includes(w)) L[v].push(w); // partners of partners: the whole corner
+    this.mates = L;
+  }
   wake() { this.asleep = false; this.still = 0; this.post = 0; }
   resew() { this.X.set(this.X0); this.P.set(this.X0); this.sewT = 0; this.wake(); }
   setSeamOpen(pairs, open) { const set = new Set(pairs.map(p => p[0] + ':' + p[1])); for (let k = 0; k < this.ns; k++) if (set.has(this.Sa[k] + ':' + this.Sb[k])) this.Son[k] = open ? 0 : (this.Skind[k] === 3 ? this.Son[k] || 0 : 1); this.wake(); }
@@ -1538,6 +1545,7 @@ class ClothSim {
         X[ka] -= dx * l * wa; X[ka + 1] -= dy * l * wa; X[ka + 2] -= dz * l * wa; X[kb] += dx * l * wb; X[kb + 1] += dy * l * wb; X[kb + 2] += dz * l * wb;
       }
       if (this.grab) this.grabHold(X); // the point under the cursor stays under the cursor
+      if (this.selfColl && (s & 1) && !((this.post || 0) > 240 && !this.grab && !this.wind)) this.selfCollide(); // contacts are frozen once the drape has settled ~4 s
       // body collision + friction + floor
       for (let i = 0; i < n; i++) {
         if (W[i] === 0) continue; const k = i * 3;
@@ -1550,7 +1558,33 @@ class ClothSim {
         }
         if (X[k + 1] < th) { X[k + 1] = th; X[k] -= (X[k] - P[k]) * 0.6; X[k + 2] -= (X[k + 2] - P[k + 2]) * 0.6; }
       }
-      if (this.selfColl && (s & 1) && !((this.post || 0) > 240 && !this.grab && !this.wind)) this.selfCollide(); // contacts are frozen once the drape has settled ~4 s
+      // extra projection passes for creases (groin, armpit) — only once every seam is closed, so stitches still travelling around the body are never blocked
+      if (s === 0 && !sewing) { let mg = 0; for (let m = 0; m < this.ns; m++) { if (!this.Son[m] || this.Skind[m] === 3) continue; const a2 = this.Sa[m] * 3, b2 = this.Sb[m] * 3; const g = Math.abs(X[a2] - X[b2]) + Math.abs(X[a2 + 1] - X[b2 + 1]) + Math.abs(X[a2 + 2] - X[b2 + 2]); if (g > mg) mg = g; } this.seamsClosed = mg < 0.012; }
+      if (this.seamsClosed && !sewing) for (let pass = 0; pass < 3; pass++) for (let i = 0; i < n; i++) { // re-project what a crease left inside (the field bends there, one step along its gradient is not enough)
+        if (W[i] === 0 || this.D[i] >= 0 || this.D[i] < -0.02 || sewing) continue; const k = i * 3, want = TH[i] + LAYER[i] * (th + 0.003);
+        if (!this.mates) this.buildMates();
+        const d = sampleGrid(G, X[k], X[k + 1], X[k + 2], nrm); this.D[i] = d;
+        if (d < want) {
+          const pen = Math.min(want - d, vmax), px = nrm[0] * pen, py = nrm[1] * pen, pz = nrm[2] * pen; X[k] += px; X[k + 1] += py; X[k + 2] += pz;
+          for (const q of this.mates[i]) { // a closed stitch moves as one: pushing only one side would open the seam
+            if (W[q] === 0) continue; const kq = q * 3;
+            if (Math.abs(X[kq] - X[k] + px) + Math.abs(X[kq + 1] - X[k + 1] + py) + Math.abs(X[kq + 2] - X[k + 2] + pz) < 0.006) { X[kq] += px; X[kq + 1] += py; X[kq + 2] += pz; }
+          }
+        }
+      }
+      // untangle: a point that slipped inside a thin part (a tail curled over the back, an ear) while most of its fabric
+      // neighbours are outside is taken back to them instead of being held inside by the fabric's tension
+      if (!sewing && (s & 3) === 3) {
+        if (!this._adj) this.buildAdj();
+        for (let it = 0; it < 3; it++) for (let i = 0; i < n; i++) { // repeated: a trapped cluster is freed from its edge inwards
+          if (W[i] === 0 || this.D[i] > -0.006 || sampleGrid(G, X[i * 3], X[i * 3 + 1], X[i * 3 + 2], null) > -0.006) continue; const L = this._adj[i]; let cx = 0, cy = 0, cz = 0, c = 0, deg = 0;
+          for (let t = 0; t < L.length; t += 2) { const j = L[t]; if (L[t + 1] === 0) continue; deg++; if (sampleGrid(G, X[j * 3], X[j * 3 + 1], X[j * 3 + 2], null) > 0) { cx += X[j * 3]; cy += X[j * 3 + 1]; cz += X[j * 3 + 2]; c++; } }
+          if (c * 2 <= deg || c === 0) continue;
+          const k = i * 3; X[k] = cx / c; X[k + 1] = cy / c; X[k + 2] = cz / c; P[k] = X[k]; P[k + 1] = X[k + 1]; P[k + 2] = X[k + 2];
+          const d2 = sampleGrid(G, X[k], X[k + 1], X[k + 2], nrm); this.D[i] = d2;
+          if (d2 < TH[i]) { const pen = Math.min(TH[i] - d2, vmax); X[k] += nrm[0] * pen; X[k + 1] += nrm[1] * pen; X[k + 2] += nrm[2] * pen; P[k] = X[k]; P[k + 1] = X[k + 1]; P[k + 2] = X[k + 2]; }
+        }
+      }
     }
     // sleep test on what the user sees: frame-to-frame motion (sub-step chatter that cancels out is ignored)
     let sum = 0; for (let i = 0; i < n; i++) { const k = i * 3, d = Math.abs(X[k] - X0f[k]) + Math.abs(X[k + 1] - X0f[k + 1]) + Math.abs(X[k + 2] - X0f[k + 2]); sum += d; if (d > maxMove) maxMove = d; }
