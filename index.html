@@ -2865,7 +2865,7 @@ function bindCanvas() {
 const c = renderer.canvas;
 c.addEventListener('contextmenu', e => e.preventDefault());
 c.addEventListener('pointerdown', e => {
-c.setPointerCapture(e.pointerId); ptrs.set(e.pointerId, canvasXY(e)); hideHint();
+try { c.setPointerCapture(e.pointerId); } catch (err) { /* capture is a nicety: a stylus/remote pointer that refuses it must still be able to grab */ } ptrs.set(e.pointerId, canvasXY(e)); hideHint();
 if (ptrs.size === 2) { const [a, b] = [...ptrs.values()]; pinchD = Math.hypot(a[0] - b[0], a[1] - b[1]); if (drag && drag.kind === 'grab') releaseGrab(); drag = { kind: 'pinch' }; return; }
 const [mx, my] = canvasXY(e);
 if (e.button === 2 || e.shiftKey) { drag = { kind: 'pan', x: mx, y: my }; return; }
